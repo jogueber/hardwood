@@ -10,8 +10,11 @@ package dev.hardwood.benchmarks.io;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.nio.ByteBuffer;
+import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 
 import org.junit.jupiter.api.Test;
 
@@ -22,6 +25,7 @@ import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException
 import static org.assertj.core.api.Assertions.assertThatIllegalStateException;
 import static org.assertj.core.api.Assertions.assertThatNullPointerException;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 class LatencyInputFileTest {
 
@@ -113,14 +117,59 @@ class LatencyInputFileTest {
                 failure.set(t);
             }
         });
-        delegate.readStarted.await();
-
-        assertThatIllegalStateException().isThrownBy(file::resetDiagnostics);
-
-        delegate.allowRead.countDown();
-        reader.join();
+        assertThat(delegate.readStarted.await(5, TimeUnit.SECONDS)).isTrue();
+        try {
+            assertThatIllegalStateException().isThrownBy(file::resetDiagnostics);
+        }
+        finally {
+            delegate.allowRead.countDown();
+            assertTimeoutPreemptively(Duration.ofSeconds(5), () -> reader.join());
+        }
         assertThat(failure).hasValue(null);
         file.resetDiagnostics();
+    }
+
+    @Test
+    void serializesReadRegistrationWithDiagnosticReset() throws Exception {
+        StubInputFile delegate = new StubInputFile();
+        delegate.blockReads = true;
+        ReentrantLock diagnosticsGate = new ReentrantLock(true);
+        LatencyInputFile file = new LatencyInputFile(delegate, 0, 0, diagnosticsGate);
+        AtomicReference<Throwable> readFailure = new AtomicReference<>();
+        AtomicReference<Throwable> resetFailure = new AtomicReference<>();
+        Thread reader = Thread.ofVirtual().unstarted(() -> read(file, readFailure));
+        Thread resetter = Thread.ofVirtual().unstarted(() -> reset(file, resetFailure));
+
+        diagnosticsGate.lock();
+        try {
+            reader.start();
+            awaitQueued(diagnosticsGate, reader);
+            resetter.start();
+            awaitQueued(diagnosticsGate, resetter);
+
+            diagnosticsGate.unlock();
+            assertThat(delegate.readStarted.await(5, TimeUnit.SECONDS)).isTrue();
+            assertTimeoutPreemptively(Duration.ofSeconds(5), () -> resetter.join());
+
+            assertThat(resetFailure.get()).isInstanceOf(IllegalStateException.class);
+            assertThat(file.requestCount()).isEqualTo(1);
+            assertThat(file.requestedBytes()).isEqualTo(1);
+            assertThat(file.maxConcurrentReads()).isEqualTo(1);
+        }
+        finally {
+            if (diagnosticsGate.isHeldByCurrentThread()) {
+                diagnosticsGate.unlock();
+            }
+            delegate.allowRead.countDown();
+            if (reader.isAlive()) {
+                assertTimeoutPreemptively(Duration.ofSeconds(5), () -> reader.join());
+            }
+            if (resetter.isAlive()) {
+                assertTimeoutPreemptively(Duration.ofSeconds(5), () -> resetter.join());
+            }
+        }
+
+        assertThat(readFailure).hasValue(null);
     }
 
     @Test
@@ -143,26 +192,61 @@ class LatencyInputFileTest {
     void tracksIndependentConcurrentReadDelays() throws Exception {
         LatencyInputFile file = new LatencyInputFile(new StubInputFile(), 100_000_000L, 1_000_000_000L);
         AtomicReference<Throwable> failure = new AtomicReference<>();
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch start = new CountDownLatch(1);
         Runnable read = () -> {
+            ready.countDown();
             try {
+                start.await();
                 file.readRange(0, 1);
             }
             catch (Throwable t) {
+                if (t instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
                 failure.compareAndSet(null, t);
             }
         };
 
         Thread first = Thread.ofVirtual().start(read);
         Thread second = Thread.ofVirtual().start(read);
-        while (file.requestCount() != 2) {
-            Thread.onSpinWait();
-        }
-        first.join();
-        second.join();
+        assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+        start.countDown();
+        assertTimeoutPreemptively(Duration.ofSeconds(5), () -> {
+            first.join();
+            second.join();
+        });
 
         assertThat(failure).hasValue(null);
         assertThat(file.maxConcurrentReads()).isEqualTo(2);
         assertThat(file.completedReadCount()).isEqualTo(2);
+    }
+
+    private static void read(LatencyInputFile file, AtomicReference<Throwable> failure) {
+        try {
+            file.readRange(0, 1);
+        }
+        catch (Throwable t) {
+            failure.set(t);
+        }
+    }
+
+    private static void reset(LatencyInputFile file, AtomicReference<Throwable> failure) {
+        try {
+            file.resetDiagnostics();
+        }
+        catch (Throwable t) {
+            failure.set(t);
+        }
+    }
+
+    private static void awaitQueued(ReentrantLock lock, Thread thread) {
+        assertTimeoutPreemptively(Duration.ofSeconds(5), () -> {
+            while (!lock.hasQueuedThread(thread)) {
+                assertThat(thread.isAlive()).isTrue();
+                Thread.onSpinWait();
+            }
+        });
     }
 
     private static final class StubInputFile implements InputFile {

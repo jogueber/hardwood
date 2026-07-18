@@ -14,6 +14,7 @@ import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
+import java.util.concurrent.locks.ReentrantLock;
 
 import dev.hardwood.InputFile;
 
@@ -22,6 +23,7 @@ public final class LatencyInputFile implements InputFile {
     private final InputFile delegate;
     private final long requestLatencyNanos;
     private final long bandwidthBytesPerSecond;
+    private final ReentrantLock diagnosticsGate;
     private final AtomicLong requestCount = new AtomicLong();
     private final AtomicLong completedReadCount = new AtomicLong();
     private final AtomicLong requestedBytes = new AtomicLong();
@@ -29,7 +31,13 @@ public final class LatencyInputFile implements InputFile {
     private final AtomicInteger maxConcurrentReads = new AtomicInteger();
 
     public LatencyInputFile(InputFile delegate, long requestLatencyNanos, long bandwidthBytesPerSecond) {
+        this(delegate, requestLatencyNanos, bandwidthBytesPerSecond, new ReentrantLock());
+    }
+
+    LatencyInputFile(
+            InputFile delegate, long requestLatencyNanos, long bandwidthBytesPerSecond, ReentrantLock diagnosticsGate) {
         this.delegate = Objects.requireNonNull(delegate, "delegate must not be null");
+        this.diagnosticsGate = Objects.requireNonNull(diagnosticsGate, "diagnostics gate must not be null");
         if (requestLatencyNanos < 0) {
             throw new IllegalArgumentException("request latency must not be negative");
         }
@@ -50,13 +58,19 @@ public final class LatencyInputFile implements InputFile {
     }
 
     public void resetDiagnostics() {
-        if (inFlight.get() != 0) {
-            throw new IllegalStateException("cannot reset diagnostics while reads are in flight");
+        diagnosticsGate.lock();
+        try {
+            if (inFlight.get() != 0) {
+                throw new IllegalStateException("cannot reset diagnostics while reads are in flight");
+            }
+            requestCount.set(0);
+            completedReadCount.set(0);
+            requestedBytes.set(0);
+            maxConcurrentReads.set(0);
         }
-        requestCount.set(0);
-        completedReadCount.set(0);
-        requestedBytes.set(0);
-        maxConcurrentReads.set(0);
+        finally {
+            diagnosticsGate.unlock();
+        }
     }
 
     public long requestCount() {
@@ -82,10 +96,16 @@ public final class LatencyInputFile implements InputFile {
 
     @Override
     public ByteBuffer readRange(long offset, int length) throws IOException {
-        requestCount.incrementAndGet();
-        requestedBytes.addAndGet(length);
-        int concurrent = inFlight.incrementAndGet();
-        maxConcurrentReads.accumulateAndGet(concurrent, Math::max);
+        diagnosticsGate.lock();
+        try {
+            requestCount.incrementAndGet();
+            requestedBytes.addAndGet(length);
+            int concurrent = inFlight.incrementAndGet();
+            maxConcurrentReads.accumulateAndGet(concurrent, Math::max);
+        }
+        finally {
+            diagnosticsGate.unlock();
+        }
         try {
             park(delayNanos(length));
             ByteBuffer result = delegate.readRange(offset, length);
