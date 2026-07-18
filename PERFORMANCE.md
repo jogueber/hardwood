@@ -227,12 +227,50 @@ java --add-modules jdk.incubator.vector \
 
 | Benchmark | Description |
 |-----------|-------------|
+| `LatencyAwareCoalescingBenchmark.readProjectedRows` | Full projected-row read with deterministic latency/bandwidth and cross-column gap policies |
 | `MemoryMapBenchmark.memoryMapToByteArray` | Memory map a file and copy to byte array |
 | `PageHandlingBenchmark.a_decompressPages` | Scan and decompress all pages |
 | `PageHandlingBenchmark.b_decodePages` | Scan, decompress, and decode all pages |
 | `PipelineBenchmark.a_assembleColumns` | Synchronous page decoding + column assembly |
 | `PipelineBenchmark.b_consumeRows` | Full pipeline with row-oriented access |
 | `SimdBenchmark.*` | SIMD operations (countNonNulls, markNulls, dictionary, bit unpacking) |
+
+#### Latency-Aware Cross-Column Coalescing
+
+Generate the deterministic Parquet fixtures and build the benchmark JAR from the repository root:
+
+```shell
+source .docker-venv/bin/activate
+python performance-testing/generate_latency_coalescing_data.py
+./mvnw -Pperformance-test -pl performance-testing/micro-benchmarks -am package -DskipTests
+```
+
+The repository pins PyArrow in `requirements.txt`, so use the project environment above when generating fixtures. The Parquet fixtures are generated build artifacts under `performance-testing/test-data-setup/target/benchmark-data/`; they are not source-controlled.
+
+Run a focused smoke test with the S3-like storage profile and the largest-gap fixture:
+
+```shell
+java --add-modules jdk.incubator.vector \
+  -jar performance-testing/micro-benchmarks/target/benchmarks.jar \
+  LatencyAwareCoalescingBenchmark \
+  -p profile=S3_LIKE -p thresholdPolicy=CURRENT,BREAK_EVEN \
+  -p fixture=GAP_2M -wi 1 -i 1 -f 1 -r 100ms -w 100ms
+```
+
+Run the full 27-combination matrix with the benchmark's normal warmup, measurement, and fork settings, writing JMH JSON output under `target/`:
+
+```shell
+java --add-modules jdk.incubator.vector \
+  -jar performance-testing/micro-benchmarks/target/benchmarks.jar \
+  LatencyAwareCoalescingBenchmark \
+  -rf json -rff performance-testing/micro-benchmarks/target/latency-coalescing-results.json
+```
+
+The benchmark's primary metric is average wall-clock time per complete projected-row read, in milliseconds. Its auxiliary per-operation metrics are `requests` (range reads started), `completedReads` (range reads completed), `requestedBytes` (total bytes requested), and `maxConcurrentReads` (peak simultaneous range reads). Every successful operation consumes the full reader and validates the deterministic checksum of 66.
+
+Interpret results using the predeclared criteria. The current 64 KiB threshold under-coalesces for a profile/fixture cell only if the measured gap is above 64 KiB and below that profile's calculated break-even threshold, `BREAK_EVEN` issues fewer requests than `CURRENT`, `BREAK_EVEN` improves average time across benchmark forks, and all policies produce the same checksum. Fewer requests alone do not support the hypothesis. If request count falls but average time rises while `maxConcurrentReads` falls, lost cross-column parallelism dominates the saved request latency under this model and the under-coalescing hypothesis is falsified for that cell. Mixed fork-level direction is inconclusive. The zero-latency control is a sanity check: bridging unused bytes should provide no latency benefit.
+
+The bandwidth value `B` is per request/per connection, not a shared-link bandwidth cap. The internal threshold initializes once per fork, so `-f 0` is unsupported. The benchmark uses one mutable invocation reader in `Scope.Benchmark`; use JMH's default single-thread execution and do not override it with `-t` greater than 1.
 
 **JMH options:**
 
