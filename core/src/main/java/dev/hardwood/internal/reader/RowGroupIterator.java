@@ -568,7 +568,8 @@ public class RowGroupIterator {
     /// adjacent column chunks. Adjacent chunks are typically 0 bytes apart,
     /// but writers may emit padding / checksum bytes; 64 KB tolerates that
     /// without paying for sizeable dead bytes between non-adjacent chunks.
-    private static final int MAX_CROSS_COL_GAP_BYTES = 64 * 1024;
+    private static final int MAX_CROSS_COL_GAP_BYTES =
+            CrossColumnCoalescingConfig.readMaxGapBytes();
 
     /// Coalesces the *first* read of multiple columns within this row group
     /// into a smaller number of larger ranged GETs. See #374.
