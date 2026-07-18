@@ -7,7 +7,12 @@
  */
 package dev.hardwood.benchmarks;
 
+import java.io.IOException;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import dev.hardwood.benchmarks.LatencyAwareCoalescingBenchmark.Fixture;
 import dev.hardwood.benchmarks.LatencyAwareCoalescingBenchmark.StorageProfile;
@@ -17,6 +22,17 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class LatencyAwareCoalescingBenchmarkTest {
+
+    @Test
+    void explainsHowToGenerateMissingFixture(@TempDir Path temporaryDirectory) {
+        Path missingFixture = temporaryDirectory.resolve("missing.parquet");
+
+        assertThatThrownBy(() -> LatencyAwareCoalescingBenchmark.readFixture(missingFixture))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining(missingFixture.toString())
+                .hasMessageContaining("python performance-testing/generate_latency_coalescing_data.py")
+                .hasCauseInstanceOf(NoSuchFileException.class);
+    }
 
     @Test
     void resolvesProfileThresholds() {

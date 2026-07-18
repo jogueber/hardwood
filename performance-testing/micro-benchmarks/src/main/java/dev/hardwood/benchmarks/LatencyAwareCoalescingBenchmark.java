@@ -10,6 +10,7 @@ package dev.hardwood.benchmarks;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -67,9 +68,18 @@ public class LatencyAwareCoalescingBenchmark {
         System.setProperty("hardwood.internal.maxCrossColumnGapBytes",
                 Integer.toString(selectedProfile.thresholdBytes(selectedThresholdPolicy)));
 
-        fixtureBytes = ByteBuffer.wrap(Files.readAllBytes(selectedFixture.path())).asReadOnlyBuffer();
+        fixtureBytes = ByteBuffer.wrap(readFixture(selectedFixture.path())).asReadOnlyBuffer();
         try (ParquetFileReader validationReader = ParquetFileReader.open(InputFile.of(fixtureBytes.duplicate()))) {
             validateFixtureShape(selectedFixture, validationReader);
+        }
+    }
+
+    static byte[] readFixture(Path path) throws IOException {
+        try {
+            return Files.readAllBytes(path);
+        } catch (NoSuchFileException e) {
+            throw new IOException("Missing benchmark fixture " + path
+                    + "; generate it with: python performance-testing/generate_latency_coalescing_data.py", e);
         }
     }
 
