@@ -3,8 +3,7 @@
 #
 #  Copyright The original authors
 #
-#  Licensed under the Apache License version 2.0, available at
-#  http://www.apache.org/licenses/LICENSE-2.0
+#  Licensed under the Apache Software License version 2.0, available at http://www.apache.org/licenses/LICENSE-2.0
 #
 
 """Generate deterministic Parquet fixtures with physical inter-column gaps."""
